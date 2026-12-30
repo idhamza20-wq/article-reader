@@ -1,0 +1,12 @@
+{
+  "manifest_version": 3,
+  "name": "Article reader",
+  "version": "1.0",
+  "description": "Reads articles aloud. Paste a link, or click the button on the article you are viewing.",
+  "minimum_chrome_version": "116",
+  "permissions": ["activeTab", "scripting"],
+  "host_permissions": ["https://*/*", "http://*/*"],
+  "background": { "service_worker": "background.js" },
+  "action": { "default_title": "Listen to this article", "default_icon": { "16": "icon16.png", "48": "icon48.png", "128": "icon128.png" } },
+  "icons": { "16": "icon16.png", "48": "icon48.png", "128": "icon128.png" }
+}

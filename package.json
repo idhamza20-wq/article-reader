@@ -1,0 +1,15 @@
+{
+  "name": "article-reader",
+  "version": "1.1.0",
+  "private": true,
+  "description": "Article reader browser extension with local Kokoro-82M neural TTS voices",
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "dependencies": {
+    "kokoro-js": "^1.2.1"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0"
+  }
+}

@@ -3,7 +3,7 @@ const $=i=>document.getElementById(i), esc=s=>String(s).replace(/[&<>"']/g,c=>'&
 const LS={get(k,d){try{return JSON.parse(localStorage.getItem(k))??d}catch{return d}},set(k,v){try{localStorage.setItem(k,JSON.stringify(v));return true}catch{return false}}};
 const say=s=>{$('note').textContent=s||''};
 const prefs=Object.assign({voice:'',rate:.9,gap:.7,mode:'explain',amb:'',vol:.3},LS.get('rtm.prefs',{}));
-if(prefs.v!==2){prefs.v=2;prefs.pick=''}
+if(prefs.v!==3){prefs.v=3;prefs.pick=''}
 const savePrefs=()=>LS.set('rtm.prefs',prefs);
 
 /* ---------- Sample ---------- */
@@ -202,16 +202,173 @@ function paint(){
   if($('left').textContent!==txt){$('left').textContent=txt;$('seek').setAttribute('aria-valuetext',txt)}
 }
 const heard=ms=>{said+=ms/1000*cps()*prefs.rate};
-setInterval(()=>{const now=Date.now(),d=Math.min(now-seen,1500);seen=now;if(ui!=='play'||!live)return;if(!exact)heard(d);paint()},200);const spot=()=>{const x=$('seek').value/1000*total;return marks.findLast(m=>m.at<=x)};
+setInterval(()=>{const now=Date.now(),d=Math.min(now-seen,1500);seen=now;if(ui!=='play'||!live||(isKokoro()&&!kCur))return;if(!exact)heard(d);paint()},200);const spot=()=>{const x=$('seek').value/1000*total;return marks.findLast(m=>m.at<=x)};
 $('seek').oninput=()=>{drag=true;const m=spot();$('seek').style.setProperty('--p',$('seek').value/10+'%');if(m){$('left').textContent=clock(m.at)+' of '+clock(total);$('what').hidden=false;$('what').textContent=m.s.trim()}};
 $('seek').onchange=()=>{const m=spot();drag=false;if(!m)return;const to={b:m.b,k:m.k};touched=0;
   if(ui==='play'||ui==='wait')play(to);else{halt();art.cur=to;mark(true);progress();store()}};
 /* ---------- Speaking ---------- */
+const KOKORO_VOICES=[
+  {id:'af_heart',name:'Heart',lang:'US',gender:'Female'},
+  {id:'af_bella',name:'Bella',lang:'US',gender:'Female'},
+  {id:'af_nicole',name:'Nicole',lang:'US',gender:'Female'},
+  {id:'af_aoede',name:'Aoede',lang:'US',gender:'Female'},
+  {id:'af_kore',name:'Kore',lang:'US',gender:'Female'},
+  {id:'af_sarah',name:'Sarah',lang:'US',gender:'Female'},
+  {id:'af_alloy',name:'Alloy',lang:'US',gender:'Female'},
+  {id:'af_nova',name:'Nova',lang:'US',gender:'Female'},
+  {id:'af_sky',name:'Sky',lang:'US',gender:'Female'},
+  {id:'af_jessica',name:'Jessica',lang:'US',gender:'Female'},
+  {id:'af_river',name:'River',lang:'US',gender:'Female'},
+  {id:'am_michael',name:'Michael',lang:'US',gender:'Male'},
+  {id:'am_fenrir',name:'Fenrir',lang:'US',gender:'Male'},
+  {id:'am_puck',name:'Puck',lang:'US',gender:'Male'},
+  {id:'am_echo',name:'Echo',lang:'US',gender:'Male'},
+  {id:'am_eric',name:'Eric',lang:'US',gender:'Male'},
+  {id:'am_liam',name:'Liam',lang:'US',gender:'Male'},
+  {id:'am_onyx',name:'Onyx',lang:'US',gender:'Male'},
+  {id:'am_santa',name:'Santa',lang:'US',gender:'Male'},
+  {id:'am_adam',name:'Adam',lang:'US',gender:'Male'},
+  {id:'bf_emma',name:'Emma',lang:'UK',gender:'Female'},
+  {id:'bf_isabella',name:'Isabella',lang:'UK',gender:'Female'},
+  {id:'bf_alice',name:'Alice',lang:'UK',gender:'Female'},
+  {id:'bf_lily',name:'Lily',lang:'UK',gender:'Female'},
+  {id:'bm_george',name:'George',lang:'UK',gender:'Male'},
+  {id:'bm_fable',name:'Fable',lang:'UK',gender:'Male'},
+  {id:'bm_lewis',name:'Lewis',lang:'UK',gender:'Male'},
+  {id:'bm_daniel',name:'Daniel',lang:'UK',gender:'Male'}
+];
 let ui='idle', run=0, busy=0, wake=null, keep=null;
 const named=()=>prefs.voice==='claude:mine'?{}:{voice:prefs.voice.slice(7)};   // none named: the voice chosen in Claude's settings
 const isClaude=()=>prefs.voice.startsWith('claude:');
+const isKokoro=()=>prefs.voice.startsWith('kokoro:');
 function setUI(s){ui=s;const on=s==='play'||s==='wait';document.body.classList.toggle('playing',on);$('ico').setAttribute('d',on?'M6 4h4v16H6zM14 4h4v16h-4z':'M7 4v16l13-8z');$('play').setAttribute('aria-label',on?'Pause':'Play');ambient(on);progress()}
-function silence(){speechSynthesis?.cancel();if(tts?.active())tts.stop().catch(()=>{})}
+
+/* Local Kokoro-82M neural TTS via Web Worker + Web Audio */
+let kWorker=null, kReady=false, kSeq=0, kPlayTail=Promise.resolve(), kAc=null, kCur=null;
+const kPending=new Map();
+function ensureKokoroAudio(resume=true){
+  if(!kAc)kAc=new AudioContext();
+  if(resume&&ui!=='pause'&&kAc.state==='suspended')kAc.resume().catch(()=>{});
+  return kAc;
+}
+function ensureKokoroWorker(){
+  if(kWorker)return kWorker;
+  kWorker=new Worker('kokoro-worker.js',{type:'module'});
+  kWorker.onmessage=e=>{
+    const m=e.data;if(!m)return;
+    if(m.type==='progress'){
+      if(!kReady&&isKokoro()){
+        const mb=m.total>1e6?` (${Math.round(m.loaded/1e6)} / ${Math.round(m.total/1e6)} MB)`:'';
+        say(`Loading local AI voice model (one-time download)… ${m.percent}%${mb}`);
+      }
+      return;
+    }
+    if(m.type==='status'){
+      if(isKokoro()&&!kCur){
+        if(m.stage==='initializing')say('Starting local AI voice engine…');
+        else if(m.stage==='generating'&&!live)say('Generating speech…');
+      }
+      return;
+    }
+    if(m.type==='ready'){kReady=true;if(isKokoro()&&!kCur&&!live)say('Generating speech…');return}
+    if(m.type==='audio'){
+      const p=kPending.get(m.id);if(!p)return;
+      kPending.delete(m.id);p.ok({samples:m.samples,sampleRate:m.sampleRate});
+      return;
+    }
+    if(m.type==='error'){
+      if(m.id){const p=kPending.get(m.id);if(p){kPending.delete(m.id);p.no({code:'kokoro_error',message:m.message})}}
+      else{for(const p of kPending.values())p.no({code:'kokoro_error',message:m.message});kPending.clear()}
+    }
+  };
+  kWorker.onerror=err=>{
+    const msg=err?.message||'Local voice worker failed to start.';
+    for(const p of kPending.values())p.no({code:'kokoro_error',message:msg});
+    kPending.clear();try{kWorker?.terminate()}catch{}kWorker=null;kReady=false;
+  };
+  return kWorker;
+}
+function cancelKokoro(){
+  if(kCur){const s=kCur.src;kCur.cancel?.();kCur=null;try{s.onended=null;s.stop()}catch{}}
+  for(const p of kPending.values())p.no({code:'stopped'});
+  kPending.clear();
+  if(kWorker)kWorker.postMessage({type:'cancel',minId:kSeq+1});
+  kPlayTail=Promise.resolve();
+  if(kAc?.state==='suspended')kAc.resume().catch(()=>{});
+}
+function splitKokoro(text,max=180){
+  const raw=seg?[...seg.segment(text)].map(x=>x.segment.trim()).filter(Boolean):text.split(/(?<=[.!?؟。])\s+/).map(x=>x.trim()).filter(Boolean);
+  const out=[];
+  for(const part of raw){
+    let s=part;
+    while(s.length>max){
+      let cut=Math.max(s.lastIndexOf('; ',max),s.lastIndexOf(', ',max),s.lastIndexOf(': ',max));
+      if(cut<max*.35)cut=s.lastIndexOf(' ',max);
+      if(cut<1)cut=max;
+      out.push(s.slice(0,cut+1).trim());s=s.slice(cut+1).trim();
+    }
+    if(s)out.push(s);
+  }
+  return out.length?out:[text];
+}
+function requestKokoroChunk(text,voice,speed){
+  const w=ensureKokoroWorker(),id=++kSeq;
+  return new Promise((ok,no)=>{
+    kPending.set(id,{ok,no});
+    w.postMessage({type:'speak',id,text,voice,speed});
+  });
+}
+async function playAudioChunk(samples,sampleRate,genRate,my){
+  if(my!==run)throw{code:'stopped'};
+  const ctx=ensureKokoroAudio(false);
+  if(ctx.state==='suspended'&&ui!=='pause'){try{await ctx.resume()}catch{}}
+  if(my!==run)throw{code:'stopped'};
+  return new Promise((ok,no)=>{
+    const buf=ctx.createBuffer(1,samples.length,sampleRate);
+    buf.getChannelData(0).set(samples);
+    const src=ctx.createBufferSource();
+    src.buffer=buf;
+    src.playbackRate.value=Math.max(.5,Math.min(2,prefs.rate/genRate));
+    src.connect(ctx.destination);
+    const t0=ctx.currentTime;
+    let done=false;
+    const finish=(err)=>{if(done)return;done=true;if(kCur?.src===src)kCur=null;err?no(err):ok((ctx.currentTime-t0)*1000)};
+    kCur={src,genRate,cancel:()=>finish({code:'stopped'})};
+    src.onended=()=>finish(null);
+    src.start();
+  });
+}
+function speakKokoro(text,gap,onstart,my){
+  ensureKokoroAudio();
+  const voice=prefs.voice.slice(7),rate=prefs.rate;
+  if(!kReady)say('Loading local AI voice model (one-time download)…');
+  else if(!kCur&&!live)say('Generating speech…');
+  const chunks=splitKokoro(text);
+  const jobs=chunks.map(c=>requestKokoroChunk(c,voice,rate));
+  const prev=kPlayTail;
+  const mine=(async()=>{
+    await prev.catch(()=>{});
+    if(my!==run)throw{code:'stopped'};
+    if(gap>0){await new Promise(r=>setTimeout(r,gap));if(my!==run)throw{code:'stopped'}}
+    let totalMs=0,started=false;
+    for(const job of jobs){
+      const waitNote=kReady?setTimeout(()=>{if(my===run&&!kCur)say('Generating speech…')},500):0;
+      let res;
+      try{res=await job}finally{clearTimeout(waitNote)}
+      const {samples,sampleRate}=res;
+      if(my!==run)throw{code:'stopped'};
+      if(/^(Loading local AI voice|Starting local AI voice|Generating speech)/.test($('note').textContent))say('');
+      if(!started){started=true;onstart?.()}
+      totalMs+=await playAudioChunk(samples,sampleRate,rate,my);
+      if(my!==run)throw{code:'stopped'};
+    }
+    return{playedMs:totalMs};
+  })();
+  kPlayTail=mine.catch(()=>{});
+  return mine;
+}
+
+function silence(){speechSynthesis?.cancel();cancelKokoro();if(tts?.active())tts.stop().catch(()=>{})}
 function halt(){run++;live=null;silence();setUI('idle')}
 const device=()=>(self.speechSynthesis?.getVoices()||[]).filter(v=>!/^Google/.test(v.name)).sort((a,b)=>/natural/i.test(b.name)-/natural/i.test(a.name));
 function speakDevice(text,gap,onstart,my){return new Promise((ok,no)=>setTimeout(()=>{
@@ -224,8 +381,9 @@ function reached(my,b,k,parts){if(my!==run)return;art.cur={b,k};live={b,k,parts,
 async function play(from){
   const my=++run, blocks=art.blocks;busy=0;live=null;lines.clear();let first=true,{b,k}=from||art.cur;say('');
   if(!prefs.voice)return say('No voice is available in this browser yet. Try Chrome, Edge or Brave.');
-  const cl=isClaude();if(cl&&!tts)return say('Claude voices are still loading. Try again in a moment, or choose a voice on this computer.');
-  if(cl){speechSynthesis?.cancel();tts.setRate?.(prefs.rate)}else silence();
+  const cl=isClaude(),ko=isKokoro();if(cl&&!tts)return say('Claude voices are still loading. Try again in a moment, or choose a local voice.');
+  if(cl){speechSynthesis?.cancel();cancelKokoro();tts.setRate?.(prefs.rate)}else silence();
+  if(ko)ensureKokoroAudio();
   art.cur={b,k};setUI('play');mark(true);let bad=null;
   for(;b<blocks.length;b++,k=0){
     const B=blocks[b];
@@ -237,11 +395,12 @@ async function play(from){
     const S=speech(B);
     for(;k<S.length;k++){
       let text=voiceText(S[k]);if(!/[\p{L}\p{N}]/u.test(text))continue;
-      while(busy>=(cl?2:1)&&my===run&&!bad)await new Promise(r=>wake=r);
+      while(busy>=(cl||ko?2:1)&&my===run&&!bad)await new Promise(r=>wake=r);
       if(my!==run)return;if(bad)break;
       const gap=first||k?0:prefs.gap*1000,at=[my,b,k,[S[k].length]],rate=prefs.rate;let p;busy++;
       if(cl)while(k+1<S.length&&text.length+S[k+1].length<900){text+=' '+voiceText(S[++k]);at[3].push(S[k].length)}   // longer lines: a smoother voice and fewer requests
       if(cl){const id=at.slice(0,3).join(':');lines.set(id,at);const L=[{text,id,...named(),gapBeforeMs:gap,...(tts.setRate?{}:{rate:prefs.rate})}];p=first?tts.speak(L):tts.add(L)}
+      else if(ko)p=speakKokoro(text,gap,()=>reached(...at),my);
       else p=speakDevice(text,gap,()=>reached(...at),my);
       first=false;
       const size=at[3].reduce((a,x)=>a+x,0);p.then(r=>{if(rate===prefs.rate)learn(size,r?.playedMs,rate)},e=>{if(my===run)bad??=e}).finally(()=>{if(my===run){busy--;wake?.()}});
@@ -256,13 +415,14 @@ async function play(from){
 function fail(e){
   run++;live=null;silence();setUI('idle');store();const why=e.code==='rate_limited'?e.code:e.reason||e.code;
   const min=Math.ceil((e.retryAfterMs||0)/60000);
-  say({hidden:'Paused because this page was hidden. Claude voices need it in view; a voice on this computer may keep going in the background.',
+  say({hidden:'Paused because this page was hidden. Claude voices need it in view; a local or computer voice can keep going in the background.',
     time_limit:'Paused for a while. Press play to carry on from the same place.',viewer_stopped:'Stopped. Press play to carry on.',no_gesture:'Wait a few seconds, then press play again.',
     silent:'This window could not play that voice. Try another voice, or open this page in Brave, Chrome or Edge.',
     interrupted:'Paused. Press play to carry on.',busy:'The microphone is in use. Press play when it is free.',
+    kokoro_error:`Could not load the local AI voice${e.message?` (${e.message})`:''}. Check your internet connection for the first-time model download, or switch to a computer voice:`,
     rate_limited:`Claude voices have a limit, and you have reached it for now. ${min?`Try again in about ${min} minute${min>1?"s":""}`:"Try again later"}, or carry on from here now:`,
     not_granted:'Reading aloud is turned off for this page. You can turn it on in the page\'s Permissions menu.'}[why]||'The voice stopped unexpectedly. Press play to carry on from the same place.');
-  const v=why==='rate_limited'&&spare();
+  const v=(why==='rate_limited'||why==='kokoro_error')&&spare();
   if(v){const b=document.createElement('button');b.textContent='Use a computer voice';b.onclick=()=>{spareOn=true;prefs.voice=$('voice').value='device:'+v.voiceURI;play()};$('note').append(' ',b)}
 }
 /* A stand-in voice in the article's language, for when the Claude voices run out. It is not remembered. */
@@ -273,7 +433,9 @@ function spare(){
 }
 function toggle(){
   if(ui==='play'&&isClaude()){setUI('pause');tts.pause().catch(()=>{})}
+  else if(ui==='play'&&isKokoro()&&kCur&&kAc){setUI('pause');kAc.suspend().catch(()=>{})}
   else if(ui==='play'||ui==='wait')halt();
+  else if(ui==='pause'&&isKokoro()&&kCur&&kAc){setUI('play');kAc.resume().catch(()=>play())}
   else if(ui==='pause'&&tts?.active()){setUI('play');tts.resume().catch(()=>play())}
   else play();
 }
@@ -301,11 +463,15 @@ function ambient(on){
 /* ---------- Voices and settings ---------- */
 let asked=false;
 function voices(){
-  const D=device(),C=tts?['mine','airy','buttery','glassy','rounded']:[],opts=[...C.map(v=>'claude:'+v),...D.map(v=>'device:'+v.voiceURI)];
+  const D=device(),C=tts?['mine','airy','buttery','glassy','rounded']:[],K=KOKORO_VOICES;
+  const KUS=K.filter(v=>v.lang==='US'),KUK=K.filter(v=>v.lang==='UK');
+  const opts=[...C.map(v=>'claude:'+v),...K.map(v=>'kokoro:'+v.id),...D.map(v=>'device:'+v.voiceURI)];
   if(!opts.length){$('voice').innerHTML=`<option>${asked?'No voice found':'Finding voices…'}</option>`;return}
   const want=prefs.pick||'';
   if(spareOn&&opts.includes(prefs.voice));else if(opts.includes(want))prefs.voice=want;else if(!opts.includes(prefs.voice)||(C.length&&!want&&ui==='idle'))prefs.voice=opts[0];
   $('voice').innerHTML=(C.length?`<optgroup label="Claude voices">${C.map(v=>`<option value="claude:${v}">${v==='mine'?'My Claude voice':v[0].toUpperCase()+v.slice(1)}</option>`).join('')}</optgroup>`:'')
+    +`<optgroup label="Local AI voices — US English">${KUS.map(v=>`<option value="kokoro:${v.id}">${esc(`${v.name} (${v.gender})`)}</option>`).join('')}</optgroup>`
+    +`<optgroup label="Local AI voices — British English">${KUK.map(v=>`<option value="kokoro:${v.id}">${esc(`${v.name} (${v.gender})`)}</option>`).join('')}</optgroup>`
     +(D.length?`<optgroup label="On this computer">${D.map(v=>`<option value="${esc('device:'+v.voiceURI)}">${esc(v.name.replace(/^Microsoft /,''))}</option>`).join('')}</optgroup>`:'');
   $('voice').value=prefs.voice;
 }
@@ -313,14 +479,14 @@ function labels(){$('rateO').textContent=(+prefs.rate).toFixed(2)+'×';$('volBox
 prefs.gap=.7;
 for(const k of['rate','mode','amb','vol'])$(k).value=prefs[k];labels();
 $('voice').onchange=e=>{const on=ui==='play'||ui==='wait';if(!on)halt();spareOn=false;prefs.voice=prefs.pick=e.target.value;savePrefs();on?play():hear()};
-$('rate').oninput=e=>{prefs[e.target.id]=+e.target.value;labels();savePrefs();progress();if(e.target.id==='rate'&&isClaude())tts?.setRate?.(prefs.rate)};
+$('rate').oninput=e=>{prefs[e.target.id]=+e.target.value;labels();savePrefs();progress();if(e.target.id==='rate'){if(isClaude())tts?.setRate?.(prefs.rate);if(isKokoro()&&kCur)kCur.src.playbackRate.value=Math.max(.5,Math.min(2,prefs.rate/kCur.genRate))}};
 $('mode').onchange=e=>{const on=ui==='play'||ui==='wait';halt();prefs.mode=e.target.value;savePrefs();art.cur.k=0;mark(false);if(on)play()};
 $('amb').onchange=e=>{prefs.amb=e.target.value;savePrefs();labels();ambient(ui==='play'||ui==='wait')};
 $('vol').oninput=e=>{prefs.vol=+e.target.value;savePrefs();ambient(ui==='play'||ui==='wait')};
 function hear(){
   halt();const my=run,s='Hello. This is how I sound. Settle in, and we will read together.';
-  const p=isClaude()&&tts?(tts.setRate?.(prefs.rate),tts.speak(s,{...named(),rate:prefs.rate,language:'en'})):speakDevice(s,0,null,my);
-  p.catch(e=>{if(my===run&&e.reason!=='replaced')fail(e)});
+  const p=isClaude()&&tts?(tts.setRate?.(prefs.rate),tts.speak(s,{...named(),rate:prefs.rate,language:'en'})):isKokoro()?speakKokoro(s,0,null,my):speakDevice(s,0,null,my);
+  p.catch(e=>{if(my===run&&e.reason!=='replaced'&&e.code!=='stopped')fail(e)});
 }
 
 /* ---------- Pasting and pictures ---------- */

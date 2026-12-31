@@ -4,6 +4,11 @@
   "version": "1.0",
   "description": "Reads articles aloud. Paste a link, or click the button on the article you are viewing.",
   "minimum_chrome_version": "116",
+  "cross_origin_opener_policy": { "value": "same-origin" },
+  "cross_origin_embedder_policy": { "value": "credentialless" },
+  "content_security_policy": {
+    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self';"
+  },
   "permissions": ["activeTab", "scripting"],
   "host_permissions": ["https://*/*", "http://*/*"],
   "background": { "service_worker": "background.js" },
